@@ -43,6 +43,7 @@ pub const ShaderProgram = struct {
     i_palette_size: c.GLint,
     i_palette_bg: c.GLint,
     i_palette_fg: c.GLint,
+    i_transparent_background: c.GLint,
 
     pub fn init(frag_source: [:0]const u8) !ShaderProgram {
         // Compile vertex shader
@@ -60,8 +61,38 @@ pub const ShaderProgram = struct {
         if (frag == 0) return error.CreateFragmentShaderFailed;
         defer c.glDeleteShader(frag);
 
-        const frag_src_ptr: [*:0]const u8 = frag_source.ptr;
-        const frag_src: [*c]const [*c]const u8 = @ptrCast(&frag_src_ptr);
+        // Inject shared prelude after precision line (or after #version).
+        const prelude = @embedFile("shader_prelude.glsl");
+        const frag_full = blk: {
+            if (std.mem.indexOf(u8, frag_source, "uniform int iTransparentBackground;") != null) {
+                const out = try std.heap.page_allocator.alloc(u8, frag_source.len + 1);
+                @memcpy(out[0..frag_source.len], frag_source);
+                out[out.len - 1] = 0;
+                break :blk out;
+            }
+            const insert_pos: usize = pos: {
+                if (std.mem.indexOf(u8, frag_source, "#version")) |ver_pos| {
+                    const ver_nl = std.mem.indexOfPos(u8, frag_source, ver_pos, "\n") orelse break :pos 0;
+                    // Prefer after precision declaration (GLES requires precision before float types).
+                    if (std.mem.indexOfPos(u8, frag_source, ver_nl + 1, "precision")) |p_pos| {
+                        if (std.mem.indexOfPos(u8, frag_source, p_pos, "\n")) |p_nl| {
+                            break :pos p_nl + 1;
+                        }
+                    }
+                    break :pos ver_nl + 1;
+                }
+                break :pos 0;
+            };
+            const out = try std.heap.page_allocator.alloc(u8, frag_source.len + prelude.len + 1);
+            @memcpy(out[0..insert_pos], frag_source[0..insert_pos]);
+            @memcpy(out[insert_pos .. insert_pos + prelude.len], prelude);
+            @memcpy(out[insert_pos + prelude.len .. out.len - 1], frag_source[insert_pos..]);
+            out[out.len - 1] = 0;
+            break :blk out;
+        };
+        defer std.heap.page_allocator.free(frag_full);
+        const frag_src_z: [*:0]const u8 = @ptrCast(frag_full.ptr);
+        const frag_src: [*c]const [*c]const u8 = @ptrCast(&frag_src_z);
         c.glShaderSource(frag, 1, frag_src, null);
         c.glCompileShader(frag);
         try checkShaderCompile(frag, "fragment");
@@ -124,6 +155,7 @@ pub const ShaderProgram = struct {
             .i_palette_size = c.glGetUniformLocation(program, "iPaletteSize"),
             .i_palette_bg = c.glGetUniformLocation(program, "iPaletteBg"),
             .i_palette_fg = c.glGetUniformLocation(program, "iPaletteFg"),
+            .i_transparent_background = c.glGetUniformLocation(program, "iTransparentBackground"),
         };
     }
 
@@ -142,6 +174,22 @@ pub const ShaderProgram = struct {
             c.glUniform3f(self.i_palette_bg, pal.background.r, pal.background.g, pal.background.b);
         if (self.i_palette_fg >= 0)
             c.glUniform3f(self.i_palette_fg, pal.foreground.r, pal.foreground.g, pal.foreground.b);
+    }
+
+    /// Remove any palette the program was carrying (e.g. a workspace that
+    /// overrides `theme` switches back to no theme without changing shader).
+    pub fn clearPalette(self: *const ShaderProgram) void {
+        c.glUseProgram(self.program);
+
+        for (self.i_palette) |loc| {
+            if (loc >= 0) c.glUniform3f(loc, 0.0, 0.0, 0.0);
+        }
+        if (self.i_palette_size >= 0)
+            c.glUniform1i(self.i_palette_size, 0);
+        if (self.i_palette_bg >= 0)
+            c.glUniform3f(self.i_palette_bg, 0.0, 0.0, 0.0);
+        if (self.i_palette_fg >= 0)
+            c.glUniform3f(self.i_palette_fg, 0.0, 0.0, 0.0);
     }
 
     pub const WindowRect = struct {
@@ -173,16 +221,24 @@ pub const ShaderProgram = struct {
         /// with a constant alpha, so every shader fades without knowing.
         fade: f32 = 1.0,
         fade_bg: [3]f32 = .{ 0.02, 0.02, 0.02 },
+        transparent_background: bool = false,
     };
 
     pub fn draw(self: *const ShaderProgram, u: FrameUniforms) void {
         c.glViewport(0, 0, @intFromFloat(u.width), @intFromFloat(u.height));
         // The fullscreen triangle covers every pixel, so the clear only
         // matters while fading: it is the background the frame is blended
-        // onto. Alpha 1 — the EGL config has an alpha channel and a
-        // translucent clear would show the compositor's own color through.
+        // onto. Transparent background mode keeps alpha 0 so wallpaper layers
+        // behind can show through.
         const fading = u.fade < 1.0;
-        if (fading) c.glClearColor(u.fade_bg[0], u.fade_bg[1], u.fade_bg[2], 1.0);
+        if (fading) {
+            if (u.transparent_background) c.glClearColor(0.0, 0.0, 0.0, 0.0)
+            else c.glClearColor(u.fade_bg[0], u.fade_bg[1], u.fade_bg[2], 1.0);
+        } else if (u.transparent_background) {
+            c.glClearColor(0.0, 0.0, 0.0, 0.0);
+        } else {
+            c.glClearColor(0.0, 0.0, 0.0, 1.0);
+        }
         c.glClear(c.GL_COLOR_BUFFER_BIT);
 
         c.glUseProgram(self.program);
@@ -212,18 +268,40 @@ pub const ShaderProgram = struct {
         if (self.i_window_count >= 0)
             c.glUniform1i(self.i_window_count, @intCast(u.window_count));
 
-        // Constant-alpha blend rather than SRC_ALPHA: the fragment alpha is
-        // whatever the shader wrote (buddy passes a sprite's through), and
-        // the fade must not depend on it. Effects that blend in their own
-        // offscreen passes (milkdrop) do so in `upload`, before this, and
-        // leave GL_BLEND off, which is the state this expects.
-        if (fading) {
+        if (self.i_transparent_background >= 0)
+            c.glUniform1i(self.i_transparent_background, if (u.transparent_background) @as(c_int, 1) else @as(c_int, 0));
+
+        // In transparent mode shaders premultiply their output by the
+        // effect alpha, matching the premultiplied surface the compositor
+        // expects. Blending with ONE / ONE_MINUS_SRC_ALPHA over a cleared
+        // transparent target keeps the fragment untouched instead of
+        // multiplying RGB by alpha twice or squaring the alpha channel.
+        // The launch fade then scales the premultiplied frame (color and
+        // alpha together) with dst *= fade.
+        //
+        // Opaque mode keeps the existing constant-alpha fade over the
+        // cleared theme background (or near-black without a theme).
+        // Effects that blend in their own offscreen passes (milkdrop) do so
+        // in `upload`, before this, and leave GL_BLEND off.
+        if (u.transparent_background) {
             c.glEnable(c.GL_BLEND);
-            c.glBlendColor(0.0, 0.0, 0.0, u.fade);
-            c.glBlendFunc(c.GL_CONSTANT_ALPHA, c.GL_ONE_MINUS_CONSTANT_ALPHA);
+            c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+            c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
+            if (fading) {
+                c.glBlendColor(0.0, 0.0, 0.0, u.fade);
+                c.glBlendFunc(c.GL_ZERO, c.GL_CONSTANT_ALPHA);
+                c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
+            }
+            c.glDisable(c.GL_BLEND);
+        } else {
+            if (fading) {
+                c.glEnable(c.GL_BLEND);
+                c.glBlendColor(0.0, 0.0, 0.0, u.fade);
+                c.glBlendFunc(c.GL_CONSTANT_ALPHA, c.GL_ONE_MINUS_CONSTANT_ALPHA);
+            }
+            c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
+            if (fading) c.glDisable(c.GL_BLEND);
         }
-        c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
-        if (fading) c.glDisable(c.GL_BLEND);
     }
 
     /// Idempotent: glDelete* on handle 0 is a spec'd no-op, and handles

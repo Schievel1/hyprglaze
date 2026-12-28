@@ -83,8 +83,7 @@ void main() {
     vec2 p = (gl_FragCoord.xy - res * 0.5) / unit;
     vec2 wrap = res / unit;   // screen size in blob units
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.07, 0.06, 0.1);
-
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.07, 0.06, 0.1));
     vec3 front = iBlobFront;
     vec3 back = iBlobBack;
 
@@ -120,5 +119,7 @@ void main() {
     col = mix(col, iPaletteFg, rim(db, to_light, px) * lamp * 0.35 * cb * (1.0 - cf));
     col = mix(col, iPaletteFg, rim(df, to_light, px) * lamp * 0.35 * cf);
 
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

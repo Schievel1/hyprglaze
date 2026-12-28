@@ -39,5 +39,8 @@ void main() {
     col = mix(col, 1.0 - col, iMdInvert);
 
     vec3 bg = iPaletteSize > 0 ? iPaletteBg : vec3(0.02);
-    fragColor = vec4(1.0 - (1.0 - bg) * (1.0 - col), 1.0);
+    vec3 outc = 1.0 - (1.0 - bg) * (1.0 - col);
+    float bga = bgAlpha();
+    float ea = clamp(length(outc - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(outc - bg, outc, ea);
 }

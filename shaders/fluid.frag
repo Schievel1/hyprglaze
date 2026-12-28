@@ -29,7 +29,7 @@ float sdRoundBox(vec2 p, vec2 center, vec2 half_size, float radius) {
 void main() {
     vec2 fc = gl_FragCoord.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14));
     vec3 muted = (iPaletteSize > 8) ? iPalette[8] : vec3(0.43, 0.42, 0.53);
     vec3 accent = (iPaletteSize > 5) ? iPalette[5] : vec3(0.77, 0.65, 0.91);
 
@@ -121,8 +121,9 @@ void main() {
     float intensity = smoothstep(0.1, 0.5, field);
 
     // Thin colored lines on a surface-color background
-    col = mix(col, field_color, line * intensity);
+    float ea = line * intensity;
+    col = mix(col, field_color, ea);
 
-
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

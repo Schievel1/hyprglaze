@@ -66,5 +66,8 @@ void main() {
     vec3 bg = iPaletteSize > 0 ? iPaletteBg : vec3(0.01, 0.01, 0.02);
     vec3 col = bg + light * (1.0 - bg);
     col *= 1.0 - 0.1 * length(uv - 0.5);
-    fragColor = vec4(min(col, 1.0), 1.0);
+    vec3 outc = min(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(length(outc - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(outc - bg, outc, ea);
 }

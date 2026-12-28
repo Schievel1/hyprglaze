@@ -154,8 +154,8 @@ vec3 slot(float s, vec3 otherwise) {
 
 void main() {
     vec2 p = gl_FragCoord.xy;
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.118, 0.118, 0.180);
-    fragColor = vec4(bg, 1.0);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.118, 0.118, 0.180));
+    fragColor = hyprglazeColor(vec3(0.0), bg, 0.0);
     if (p.x < iDitherBox.x || p.y < iDitherBox.y || p.x > iDitherBox.z || p.y > iDitherBox.w) return;
     if (p.x > iDitherHole.x && p.y > iDitherHole.y && p.x < iDitherHole.z && p.y < iDitherHole.w) return;
 
@@ -189,5 +189,6 @@ void main() {
 
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     vec3 ink = mix(slot(iDitherInk.y, vec3(0.43, 0.58, 0.70)), slot(iDitherInk.x, fg), shade);
-    fragColor = vec4(mix(bg, ink, cover), 1.0);
+    vec3 outc = mix(bg, ink, cover);
+    fragColor = hyprglazeColor(outc - bg, outc, cover);
 }

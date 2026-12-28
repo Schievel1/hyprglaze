@@ -65,11 +65,13 @@ void main() {
     vec2 p = gl_FragCoord.xy;
     float cover = max(ribbon(0, iSkeinLook.x, p), ribbon(1, iSkeinLook.y, p));
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.118, 0.118, 0.180);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.118, 0.118, 0.180));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     // One color at the left running into another at the right.
     float along = smoothstep(0.08, 0.92, p.x / iResolution.x);
     vec3 ink = mix(slot(iSkeinInk.x, vec3(0.85, 0.70, 0.95)), slot(iSkeinInk.y, vec3(0.55, 0.78, 0.98)), along);
     ink = mix(ink, fg, iSkeinInk.z);
-    fragColor = vec4(mix(bg, ink, cover), 1.0);
+    vec3 outc = mix(bg, ink, cover);
+    float bga = bgAlpha();
+    fragColor = hyprglazeColor(outc - bg, outc, cover);
 }

@@ -186,7 +186,7 @@ vec3 paint(vec3 light, float rim, float far, vec3 bg, vec3 keyc, vec3 skyc) {
 
 void main() {
     vec2 fc = gl_FragCoord.xy;
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     int ks = int(iOrbLook.x);
     int fs = int(iOrbLook.y);
@@ -268,5 +268,8 @@ void main() {
     // Under it, the still noise that keeps smooth dark gradients from
     // banding in eight bits.
     vec3 noise = vec3(dither(ip, 0u), dither(ip, 0x9e3779b9u), dither(ip, 0x7f4a7c15u)) - 0.5;
-    fragColor = vec4(acc + noise / 255.0, 1.0);
+    vec3 col = acc + noise / 255.0;
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

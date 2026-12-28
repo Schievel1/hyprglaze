@@ -99,7 +99,8 @@ void main() {
     vec3 bark_c = mix(stem_c, vec3(0.30, 0.22, 0.12), 0.55);
 
     // Flat theme surface behind the garden.
-    vec3 col = (iPaletteSize > 0) ? iPalette[0] : vec3(0.15, 0.14, 0.23);
+    vec3 bg = (iPaletteSize > 0) ? iPalette[0] : vec3(0.15, 0.14, 0.23);
+    vec3 col = bg;
 
     vec3 light = vec3(0.0);
 
@@ -168,10 +169,13 @@ void main() {
     }
 
     // Soft Reinhard so dense foliage stays colored instead of clipping.
-    col += light * iBright / (1.0 + 0.35 * light * iBright);
+    vec3 lit = light * iBright / (1.0 + 0.35 * light * iBright);
+    col += lit;
 
     // Beat: the garden breathes, barely.
     col += leaf_c * iBeat * 0.015;
 
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(max(max(lit.r,lit.g),lit.b) * 1.5, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

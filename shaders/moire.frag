@@ -76,7 +76,7 @@ vec2 deflect(vec2 p) {
 void main() {
     vec2 fc = gl_FragCoord.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.01, 0.012, 0.025);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.01, 0.012, 0.025));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.85);
 
     vec2 D = deflect(fc);
@@ -199,5 +199,7 @@ void main() {
     vec2 uv = fc / iResolution.xy;
     col *= 1.0 - 0.25 * dot(uv - 0.5, uv - 0.5) * 4.0 * 0.5;
 
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

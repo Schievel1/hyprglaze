@@ -137,7 +137,7 @@ float resonance(bool high, float s) {
 
 void main() {
     vec2 fc = gl_FragCoord.xy;
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.02, 0.03);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.02, 0.03));
     vec3 beam1 = (iPaletteSize > iLaserColor) ? iPalette[iLaserColor] : vec3(1.0, 0.15, 0.2);
     vec3 beam2 = (iPaletteSize > iLaserColor2) ? iPalette[iLaserColor2] : vec3(0.2, 0.5, 1.0);
 
@@ -194,5 +194,7 @@ void main() {
 
     // Soft shoulder so overlapping legs and flares saturate gracefully.
     vec3 col = bg + light / (1.0 + 0.25 * light);
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

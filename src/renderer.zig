@@ -16,6 +16,7 @@
 //!   loop waits on a frame callback; see `prime`.
 
 const std = @import("std");
+const c = @import("c");
 const iohelp = @import("core/io_helper.zig");
 const wayland = @import("core/wayland.zig");
 const egl_mod = @import("core/egl.zig");
@@ -38,6 +39,7 @@ pub const Scene = struct {
     window_count: u8,
 };
 
+
 pub const Renderer = struct {
     allocator: std.mem.Allocator,
     /// main's config. The struct is replaced in place on a reload, so the
@@ -54,6 +56,11 @@ pub const Renderer = struct {
     pal: ?palette_mod.Palette,
     /// Expanded path of the loaded fragment shader, owned.
     shader_path: []const u8,
+    monitor_name: ?[]u8 = null,
+    /// Current effective transparent-background flag (global, per-monitor,
+    /// per-workspace or CLI). Kept out of `cfg` because the effective value
+    /// can differ per workspace while the global config must stay intact.
+    transparent_background: bool = false,
     /// Whether `egl` and `prog` are live.
     gl_live: bool,
     /// Surface size in BUFFER pixels, which on a scaled output are larger
@@ -80,9 +87,12 @@ pub const Renderer = struct {
         allocator: std.mem.Allocator,
         cfg: *const config_mod.Config,
         wl: *wayland.WaylandState,
+        effect_name: []const u8,
         pal: ?palette_mod.Palette,
         shader_path: []const u8,
         frag_source: [:0]const u8,
+        monitor_name: ?[]const u8,
+        transparent_background: bool,
     ) !Renderer {
         var egl = egl_mod.EglState.init(wl.display, wl.egl_window.?) catch |err| {
             log.err("EGL init failed: {}", .{err});
@@ -100,7 +110,7 @@ pub const Renderer = struct {
                 wl.buffer_width, wl.buffer_height, wl.width, wl.height, s,
             });
 
-        var effect = effects.Effect.init(cfg.effect, allocator, w, h, cfg) catch |err| {
+        var effect = effects.Effect.init(effect_name, allocator, w, h, cfg) catch |err| {
             log.err("effect init failed: {}", .{err});
             return err;
         };
@@ -108,6 +118,8 @@ pub const Renderer = struct {
 
         const path = try allocator.dupe(u8, shader_path);
         errdefer allocator.free(path);
+        const mon_name: ?[]u8 = if (monitor_name) |m| try allocator.dupe(u8, m) else null;
+        errdefer if (mon_name) |m| allocator.free(m);
 
         var prog = shader_mod.ShaderProgram.init(frag_source) catch |err| {
             log.err("shader compilation failed: {}", .{err});
@@ -125,6 +137,8 @@ pub const Renderer = struct {
             .effect_name = effect.cliNameOf(),
             .pal = pal,
             .shader_path = path,
+            .monitor_name = mon_name,
+            .transparent_background = transparent_background,
             .gl_live = true,
             .width = w,
             .height = h,
@@ -137,6 +151,7 @@ pub const Renderer = struct {
     pub fn deinit(self: *Renderer) void {
         self.release();
         self.allocator.free(self.shader_path);
+        if (self.monitor_name) |m| self.allocator.free(m);
     }
 
     /// The running effect. Only valid while the pipeline is built, which is
@@ -203,7 +218,8 @@ pub const Renderer = struct {
             log.err("effect '{s}' could not be rebuilt: {}", .{ self.effect_name, err });
             return err;
         };
-        errdefer fresh.deinit();
+        var fresh_installed = false;
+        errdefer if (!fresh_installed) fresh.deinit();
 
         self.release();
 
@@ -214,6 +230,7 @@ pub const Renderer = struct {
         if (self.pal) |*p| self.prog.setPalette(p);
 
         self.effect = fresh;
+        fresh_installed = true;
         self.effect.?.upload(&self.prog);
     }
 
@@ -266,6 +283,7 @@ pub const Renderer = struct {
             .prev_index = prev_index,
             .fade = fade,
             .fade_bg = self.fadeBg(),
+            .transparent_background = self.transparent_background,
         });
     }
 
@@ -322,7 +340,7 @@ pub const Renderer = struct {
     /// `cfg.effect`: a reload that fell back to another effect leaves those
     /// two disagreeing. On failure the existing effect keeps running at the
     /// old size, which is wrong but visible, rather than taking the
-    /// wallpaper down.
+    /// background layer down.
     fn resizeEffect(self: *Renderer) bool {
         const fresh = effects.Effect.init(self.effect_name, self.allocator, self.width, self.height, self.cfg) catch |err| {
             log.warn("effect resize to {d}x{d} failed: {} — keeping the old size", .{ self.width, self.height, err });
@@ -338,54 +356,67 @@ pub const Renderer = struct {
         self.effect_name = fresh.cliNameOf();
     }
 
-    /// Apply the renderer half of a config reload: theme, effect (always
-    /// re-initialised, so per-effect params apply even when the effect name
-    /// is unchanged), and shader. `old` is the config still in force, `new`
-    /// the one being loaded; the caller commits `new` only on success. The
-    /// new effect is built before the old one is torn down, so if it fails
-    /// the running effect stays intact.
-    pub fn applyConfig(self: *Renderer, old: *const config_mod.Config, new: *const config_mod.Config) !void {
-        if (!strEql(old.theme, new.theme)) {
-            if (new.theme) |theme_name| {
-                self.pal = try palette_mod.loadTheme(self.allocator, theme_name);
-                log.info("theme reloaded: {s}", .{theme_name});
-            } else {
-                self.pal = null;
-            }
-        }
-
-        const fresh = effects.Effect.init(new.effect, self.allocator, self.width, self.height, new) catch |err| {
+    pub fn applyConfig(self: *Renderer, old: *const config_mod.Config, new: *const config_mod.Config, force: bool) !void {
+        // Build the replacement effect first; this is the most likely
+        // failure point (bad name/params).
+        var fresh = effects.Effect.init(new.effect, self.allocator, self.width, self.height, new) catch |err| {
             log.warn("effect '{s}' failed: {} — keeping the current effect", .{ new.effect, err });
             return err;
         };
+        errdefer fresh.deinit();
+
+        var new_pal = self.pal;
+        const theme_changed = force or !palette_mod.themeNamesEqual(old.theme, new.theme);
+        if (theme_changed) {
+            if (new.theme) |theme_name| {
+                new_pal = palette_mod.loadTheme(self.allocator, theme_name) catch |err| {
+                    log.warn("theme '{s}' failed: {} — keeping the current theme", .{ theme_name, err });
+                    return err;
+                };
+            } else {
+                new_pal = null;
+            }
+        }
+
+        // Shader — explicit config, else the new effect's default.
+        const desired = if (new.shader.len > 0) new.shader else fresh.defaultShader();
+        const new_path = try config_mod.expandHome(self.allocator, desired);
+        errdefer self.allocator.free(new_path);
+
+        var new_prog: ?shader_mod.ShaderProgram = null;
+        const shader_changed = force or !std.mem.eql(u8, new_path, self.shader_path);
+        if (shader_changed) {
+            new_prog = try compileShader(self.allocator, new_path);
+            if (new_pal) |*p| new_prog.?.setPalette(p) else new_prog.?.clearPalette();
+        } else {
+            if (new_pal) |*p| {
+                self.prog.setPalette(p);
+            } else if (theme_changed) {
+                self.prog.clearPalette();
+            }
+        }
+
+        // Commit. From here on nothing can fail.
         const name_changed = !std.mem.eql(u8, old.effect, new.effect);
         self.install(fresh);
+        self.transparent_background = new.transparent_background;
         log.info("effect {s}: {s}", .{ if (name_changed) "switched" else "reloaded", new.effect });
-
-        // Shader — explicit config, else the effect's default.
-        const desired = if (new.shader.len > 0) new.shader else self.fx().defaultShader();
-        const new_path = try config_mod.expandHome(self.allocator, desired);
-        if (std.mem.eql(u8, new_path, self.shader_path)) {
-            self.allocator.free(new_path);
-            if (self.pal) |*p| self.prog.setPalette(p);
-            return;
+        if (theme_changed) {
+            self.pal = new_pal;
+            log.info("theme reloaded: {s}", .{new.theme orelse "(none)"});
         }
-        errdefer self.allocator.free(new_path);
-        var new_prog = try compileShader(self.allocator, new_path);
-        if (self.pal) |*p| new_prog.setPalette(p);
-        self.prog.deinit();
-        self.prog = new_prog;
-        log.info("shader reloaded: {s}", .{new_path});
-        self.allocator.free(self.shader_path);
-        self.shader_path = new_path;
+        if (new_prog) |prog| {
+            self.prog.deinit();
+            self.prog = prog;
+            self.allocator.free(self.shader_path);
+            self.shader_path = new_path;
+            log.info("shader reloaded: {s}", .{new_path});
+        } else {
+            self.allocator.free(new_path);
+        }
     }
-};
 
-fn strEql(a: ?[]const u8, b: ?[]const u8) bool {
-    if (a == null and b == null) return true;
-    if (a == null or b == null) return false;
-    return std.mem.eql(u8, a.?, b.?);
-}
+};
 
 fn compileShader(allocator: std.mem.Allocator, path: []const u8) !shader_mod.ShaderProgram {
     const source = try loadShaderFile(allocator, path);

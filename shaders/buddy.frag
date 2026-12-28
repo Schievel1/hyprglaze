@@ -75,7 +75,7 @@ void main() {
     vec2 fc = gl_FragCoord.xy;
     vec2 uv = fc / iResolution.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.01, 0.03);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.01, 0.03));
     vec3 col = bg;
 
     // Window outlines
@@ -241,5 +241,7 @@ void main() {
     }
 
     col *= 1.0 - 0.2 * length(uv - 0.5);
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

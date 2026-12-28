@@ -170,5 +170,8 @@ void main() {
     // (Time-varying dither reads as full-screen shimmer — keep it frozen.)
     col += (hash21(fc) - 0.5) * 0.008;
 
-    fragColor = vec4(col, 1.0);
+    vec3 bg = bgColor();
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

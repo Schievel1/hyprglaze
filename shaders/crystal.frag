@@ -198,7 +198,7 @@ void main() {
     vec2 uv = (fc - res * 0.5) / res.y;
     float t = iTime;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.098, 0.090, 0.141);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.098, 0.090, 0.141));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.88, 0.87, 0.91);
     vec3 accent = (iPaletteSize > 5) ? iPalette[5] : vec3(0.77, 0.65, 0.91);
     vec3 c_sec = (iPaletteSize > 6) ? iPalette[6] : vec3(0.61, 0.81, 0.85);
@@ -452,5 +452,8 @@ void main() {
     vec2 q = (fc / res - 0.5) * 2.0;
     col *= 1.0 - dot(q, q) * 0.28;
 
-    fragColor = vec4(bg + (col - bg) * iCrysBright, 1.0);
+    vec3 outc = bg + (col - bg) * iCrysBright;
+    float bga = bgAlpha();
+    float ea = clamp(length(outc - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(outc - bg, outc, ea);
 }

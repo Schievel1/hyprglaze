@@ -97,7 +97,7 @@ vec3 hash3(ivec2 p) {
 
 void main() {
     vec2 fc = gl_FragCoord.xy;
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     int slot = int(iCellColor);
     vec3 tint = (iPaletteSize == 0 || slot < 0 || slot >= iPaletteSize) ? fg : iPalette[slot];
@@ -414,5 +414,7 @@ void main() {
                 + 0.35 * (dither(ivec2(fc * 0.5) + ivec2(tick * 17, tick * 83)) - 0.5);
     col += grain * lens * (0.045 + 0.16 * lum);
     col += (dither(ivec2(fc)) - 0.5) / 255.0;
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

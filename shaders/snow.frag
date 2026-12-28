@@ -52,7 +52,8 @@ void main() {
 
     // The theme's background, with the faint light snow throws up from
     // the ground on a winter night.
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.03, 0.035, 0.05);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.03, 0.035, 0.05));
+    float bga = bgAlpha();
     float glow = pow(1.0 - uv.y, 2.5);
     vec3 col = bg + (iSnowInk - bg) * 0.045 * glow;
 
@@ -70,7 +71,11 @@ void main() {
     vec4 snow = texelFetch(iSnow, ivec2(fc), 0);
     vec3 tint = iSnowWarm / max(max(iSnowWarm.r, iSnowWarm.g), max(iSnowWarm.b, 1e-3));
     snow.rgb *= mix(vec3(1.0), tint, clamp(lamp * 0.4, 0.0, 1.0));
-    col = col * (1.0 - snow.a) + snow.rgb;
 
-    fragColor = vec4(col, 1.0);
+    // Composite snow over the background. In transparent mode the base
+    // background is transparent (wallpaper behind), but snow remains opaque.
+    float outA = bga + snow.a * (1.0 - bga);
+    vec3 opaqueCol = col * (1.0 - snow.a) + snow.rgb;
+    vec3 transCol = (col - bg) * (1.0 - snow.a) + snow.rgb;
+    fragColor = vec4(mix(transCol, opaqueCol, bga), outA);
 }

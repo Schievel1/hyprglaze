@@ -129,5 +129,8 @@ void main() {
         col = mix(bgColor() * 0.55, surface(0.8), pulse * 0.5);
     }
 
-    fragColor = vec4(col, 1.0);
+    vec3 bg = bgColor();
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

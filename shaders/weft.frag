@@ -57,7 +57,7 @@ float sdRoundBox(vec2 p, vec2 center, vec2 half_size, float radius) {
 void main() {
     vec2 fc = gl_FragCoord.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14));
     vec3 accent = (iPaletteSize > 5) ? iPalette[5] : vec3(0.77, 0.65, 0.91);
 
     // ---- window halos: the light behind the weave ----
@@ -123,5 +123,7 @@ void main() {
     // step on a dark surface), so even the plain background is stock.
     col += g * iWeftGrain * 0.022;
 
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

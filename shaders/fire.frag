@@ -111,7 +111,7 @@ void main() {
     vec2 uv = fc / iResolution.xy;
     float t = iFireTime;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.012, 0.008);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.012, 0.008));
     vec3 col = bg;
 
     vec4 gas = texture(iFire, fc / iFireSpan);
@@ -131,6 +131,7 @@ void main() {
     // Smoke goes down next, behind the flame: the scheme's bright black,
     // its gray, lit by the fire below it. A slow rising noise pulls it
     // into wisps.
+    float smokeA = 0.0;
     float smoke = max(gas.a, 0.0) * iSmoke;
     if (smoke > 0.002) {
         vec2 sp = vec2(fc.x * 0.0045, fc.y * 0.0035 - t * 0.22) - gas.xy * 0.0012;
@@ -139,7 +140,8 @@ void main() {
         vec3 gray = (iPaletteSize > 8) ? iPalette[8] : mix(bg, vec3(0.5), 0.5);
         float lit = (iGlow > 0.0) ? lum : smoothstep(0.0, 0.25, temp);
         vec3 smoke_col = mix(gray, light, 0.6 * lit);
-        col = mix(col, smoke_col, veil * 0.5);
+        smokeA = veil * 0.5;
+        col = mix(col, smoke_col, smokeA);
     }
 
     // The grid is coarse, so the flame's fine edge is drawn here: a noise
@@ -150,7 +152,8 @@ void main() {
     float heat = clamp(temp * (0.4 + 1.3 * n), 0.0, 1.0);
 
     // Fire over smoke and background.
-    col = mix(col, paletteHeat(heat), smoothstep(0.06, 0.36, heat));
+    float fireA = smoothstep(0.06, 0.36, heat);
+    col = mix(col, paletteHeat(heat), fireA);
 
     // Subtle vignette.
     col *= 1.0 - 0.22 * length(uv - vec2(0.5, 0.55));
@@ -158,5 +161,7 @@ void main() {
     // The glow's long falloff is too shallow for 8 bits and would band.
     col += (dither(ivec2(fc)) - 0.5) / 255.0;
 
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(max(smokeA, fireA) + lum * 0.15, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

@@ -203,9 +203,11 @@ void main() {
         v = v + c - 2.0 * v * c;
     }
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     vec3 ink = slot(iMemphisLook.x, fg);
     vec3 paper = mix(slot(iMemphisLook.y, bg), ink, iMemphisLook.z);
-    fragColor = vec4(mix(paper, ink, v), 1.0);
+    vec3 outc = mix(paper, ink, v);
+    float bga = bgAlpha();
+    fragColor = hyprglazeColor(outc - paper, outc, v);
 }

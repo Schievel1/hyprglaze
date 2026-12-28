@@ -23,7 +23,10 @@ vec3 ballColor(float seed) {
 
 void main() {
     vec2 fc = gl_FragCoord.xy;
-    vec3 col = (iPaletteSize > 0) ? iPaletteBg : vec3(0.02);
+    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.02);
+    float bga = bgAlpha();
+    vec3 col = bg;
+    float cov = 0.0;
 
     for (int i = 0; i < iBallCount && i < 150; i++) {
         vec4 A = iBalls[i * 2];
@@ -44,7 +47,9 @@ void main() {
         float h = clamp(dot(fc - A.xy, ba) / max(dot(ba, ba), 1e-4), 0.0, 1.0);
         float d = length(fc - A.xy - ba * h) - mix(r, r * 0.3, h);
         float streak = (1.0 - smoothstep(-0.75, 0.75, d)) * mix(1.0, 0.12, h);
-        col = mix(col, ballColor(A.w), max(disc, streak) * 0.85);
+        float c = max(disc, streak) * 0.85;
+        col = mix(col, ballColor(A.w), c);
+        cov = max(cov, c);
     }
 
     // Bursts: a thin ring expanding from the popped ball and fading out.
@@ -59,8 +64,10 @@ void main() {
         int ci = 1 + int(slot);
         vec3 pc = (iPaletteSize > ci) ? iPalette[ci] : vec3(0.8);
         float ring = 1.0 - smoothstep(0.5, 1.8, d);
-        col = mix(col, pc, ring * (1.0 - age) * 0.8);
+        float c = ring * (1.0 - age) * 0.8;
+        col = mix(col, pc, c);
+        cov = max(cov, c);
     }
 
-    fragColor = vec4(col, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, cov);
 }

@@ -37,7 +37,7 @@ float focusOf(int i) {
 void main() {
     vec2 fc = gl_FragCoord.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14));
     vec3 north = (iPaletteSize > 1) ? iPalette[1] : vec3(0.92, 0.43, 0.57);
     vec3 south = (iPaletteSize > 4) ? iPalette[4] : vec3(0.36, 0.62, 0.78);
 
@@ -98,5 +98,7 @@ void main() {
     col = mix(col, tint, minor * (0.10 + pulse * 0.12));
     col = mix(col, mix(tint, vec3(1.0), 0.15 + pulse * 0.35), min(line * a, 1.0));
 
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

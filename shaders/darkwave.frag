@@ -32,7 +32,7 @@ void main() {
     float bright = min(both, 1.0);
     float hot = max(both - 1.0, 0.0);
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.094, 0.094, 0.133);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.094, 0.094, 0.133));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     vec3 lamp = mix(bg, mix(hue, fg, 0.3 * hot), bright);
 
@@ -49,5 +49,7 @@ void main() {
     float fade = clamp(1.0 - 4.0 * r * r, 0.0, 1.0);
     float halo = hot * iWaveLook * 0.6 * exp(-r * r / (2.0 * 0.17 * 0.17)) * fade * fade;
 
-    fragColor = vec4(mix(bg + hue * halo, lamp, cover), 1.0);
+    vec3 outc = mix(bg + hue * halo, lamp, cover);
+    float bga = bgAlpha();
+    fragColor = hyprglazeColor(outc - bg, outc, cover);
 }

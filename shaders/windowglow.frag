@@ -48,7 +48,8 @@ void main() {
     vec2 uv = fc / iResolution.xy;
 
     // Rosé Pine: bg=#191724, surface=#26233A, muted=#6E6A86, iris=#C4A7E7
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14));
+    float bga = bgAlpha();
     vec3 surface = (iPaletteSize > 0) ? iPalette[0] : vec3(0.15, 0.14, 0.23);
     vec3 muted = (iPaletteSize > 8) ? iPalette[8] : vec3(0.43, 0.42, 0.53);
     vec3 accent = (iPaletteSize > 5) ? iPalette[5] : vec3(0.77, 0.65, 0.91);
@@ -111,5 +112,7 @@ void main() {
         col += g * iGlowGrain * (0.045 + lift * 0.05) * (1.0 + min(iGlowEnergy, 1.0) * 0.8);
     }
 
-    fragColor = vec4(col, 1.0);
+    vec3 effect = max(col - bg, vec3(0.0));
+    float ea = clamp(max(max(effect.r, effect.g), effect.b) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(effect, col, ea);
 }

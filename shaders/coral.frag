@@ -91,7 +91,7 @@ float nearFocus(vec2 fc) {
 void main() {
     vec2 fc = gl_FragCoord.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.88, 0.87, 0.96);
     vec3 warm = (iPaletteSize > 1) ? iPalette[1] : vec3(0.92, 0.43, 0.57);
     vec3 cool = (iPaletteSize > 6) ? iPalette[6] : vec3(0.61, 0.81, 0.85);
@@ -135,5 +135,7 @@ void main() {
     col = mix(col, body, fill);
     col = mix(col, rim, line * fill);
 
-    fragColor = vec4(col, 1.0);
+    float bga = bgAlpha();
+    float ea = clamp(length(col - bg) * 2.0, 0.0, 1.0);
+    fragColor = hyprglazeColor(col - bg, col, ea);
 }

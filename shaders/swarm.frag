@@ -26,7 +26,8 @@ void main() {
     vec2 uv = fc / iResolution.xy;
 
     // The theme's background as dusk: a touch lighter toward the horizon.
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.03, 0.035, 0.05);
+    vec3 bg = ((iPaletteSize > 0) ? iPaletteBg : vec3(0.03, 0.035, 0.05));
+    float bga = bgAlpha();
     float vig = 1.0 - 0.30 * length(uv - 0.5);
     vec3 col = bg * (0.92 * vig) + (bg + 0.02) * 0.10 * (1.0 - uv.y);
 
@@ -35,7 +36,9 @@ void main() {
     col += (dither(ivec2(fc)) - 0.5) / 255.0;
 
     vec4 ink = texelFetch(iFlock, ivec2(fc), 0);
-    col = col * (1.0 - ink.a) + ink.rgb;
 
-    fragColor = vec4(col, 1.0);
+    float outA = bga + ink.a * (1.0 - bga);
+    vec3 opaqueCol = col * (1.0 - ink.a) + ink.rgb;
+    vec3 transCol = (col - bg) * (1.0 - ink.a) + ink.rgb;
+    fragColor = vec4(mix(transCol, opaqueCol, bga), outA);
 }
