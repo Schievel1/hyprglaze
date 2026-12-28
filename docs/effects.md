@@ -18,9 +18,19 @@ The uniforms every shader receives, and how to add a new effect.
 | `iPalette[16]` | `vec3[]` | Theme color ramp |
 | `iPaletteSize` | `int` | Number of palette colors |
 | `iPaletteBg/Fg` | `vec3` | Theme background/foreground |
+| `iTransparentBackground` | `int` | 1 when the layer should draw over a transparent background, 0 for the normal opaque background |
 | `iParticles[300]` | `vec4[]` | Shared effect data array (buddy, starfield, visualizer, moire) |
 | `iParticleCount` | `int` | Number of active entries |
 | `iSprite` | `sampler2D` | Sprite sheet texture / FBO feedback |
+
+The injected shared prelude also provides helpers for transparent mode:
+`bgAlpha()` returns 1 in opaque mode and 0 in transparent mode, and
+`hyprglazeColor(effectRgb, opaqueRgb, alpha)` returns the normal opaque color or
+the premultiplied transparent effect color/coverage. `effectRgb` is the color
+delta over the background already scaled by coverage (typically `col - bg`);
+the helper does not multiply it by `alpha` again. Shaders should use the helper
+(or otherwise premultiply their own output) so the layer surface's premultiplied
+alpha stays valid.
 
 Effects are free to upload their own uniforms and textures instead: `particles` sends its balls as `iBalls`, `laser` its beam legs as `iLaser*`, and `ivy` bins thousands of stems and leaves into screen tiles through data textures so each pixel visits only what can reach it. `src/effects/uniforms.zig` caches an effect's own uniform locations for it.
 

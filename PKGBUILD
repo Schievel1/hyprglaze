@@ -2,7 +2,7 @@
 pkgname=hyprglaze-git
 pkgver=r1
 pkgrel=1
-pkgdesc="Wayland shader wallpaper daemon for Hyprland with window-aware effects and AI desktop buddy"
+pkgdesc="Wayland shader background layer for Hyprland with window-aware effects and AI desktop buddy"
 arch=('x86_64' 'aarch64')
 url="https://github.com/slastra/hyprglaze"
 license=('MIT')

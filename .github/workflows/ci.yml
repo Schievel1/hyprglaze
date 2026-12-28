@@ -40,8 +40,26 @@ jobs:
 
       - name: Validate shaders
         run: |
+          # The daemon injects the transparent-background shader prelude
+          # after the precision statement, unless the shader already declares
+          # its iTransparentBackground uniform; do the same so glslangValidator
+          # sees the same source that the GL compiler does.
           for f in shaders/*.frag tools/harness_probe.frag; do
-            glslangValidator "$f" || exit 1
+            if grep -qF 'uniform int iTransparentBackground;' "$f"; then
+              glslangValidator "$f" || exit 1
+            else
+              awk -v prelude=src/core/shader_prelude.glsl '
+                !done && /^precision / {
+                  print
+                  while ((getline line < prelude) > 0) print line
+                  close(prelude)
+                  done = 1
+                  next
+                }
+                { print }
+              ' "$f" > /tmp/shader-check.frag
+              glslangValidator /tmp/shader-check.frag || exit 1
+            fi
           done
 
       - name: zig build test

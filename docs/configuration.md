@@ -9,7 +9,7 @@ has the short version.
 `~/.config/hypr/hyprglaze.toml`:
 
 ```toml
-# Effects: particles, windowglow, concentric, fluid, starfield,
+# Effects: none, particles, windowglow, concentric, fluid, starfield,
 #          visualizer, milkdrop, glitch, buddy, ai-buddy, tide, fire, swarm,
 #          voltaic, moire, ivy, whorl, weft, crystal, fur, amorphous, laser,
 #          flux, coral, cellbloom, orbs, memphis, darkwave, skein, dither, snow
@@ -18,6 +18,8 @@ theme = "Rosé Pine"
 # output = "DP-1"     # monitor to render on; default is the focused one
 # output_wait = 60    # seconds to wait for a removed output to come back before
 #                     # exiting non-zero; 0 = forever (the default when unpinned)
+# transparent_background = false  # true: draw over transparency so a wallpaper
+#                                 # layer behind hyprglaze shows through
 
 [laser]
 # corner  = "bottom-left"  # first emitter: bottom-left, bottom-right, top-left, top-right
@@ -273,6 +275,7 @@ roost = true          # in quiet the flock comes down to roost on window tops, t
 ```
 hyprglaze --effect fire --theme "Rosé Pine"
 hyprglaze --output DP-1           # render on a specific monitor
+hyprglaze --transparent-background true  # let a wallpaper layer behind show through
 hyprglaze --list-effects          # list available effects
 hyprglaze --list-themes           # list available themes
 hyprglaze --set-theme "Nord"      # persist a theme to the config file (hot-reloads)
@@ -281,9 +284,113 @@ hyprglaze --help                  # full flag reference
 
 From source: substitute `zig build run --` for `hyprglaze`.
 
+## Transparent background
+
+Set `transparent_background = true` globally, in a `[monitor."NAME"]` or
+`[workspace.N]` block, or with `--transparent-background true` to let another
+background layer show through the parts of the screen where the shader has no
+effect. The effect still draws at full strength where it has coverage; the
+`none` effect leaves the whole background clear. Leave it `false` (the default)
+to draw the opaque theme background.
+
+hyprglaze uses the wlr-layer-shell background layer, like most wallpaper
+providers. Make sure the wallpaper provider is mapped below hyprglaze — for
+example, start hyprpaper, awww or mpvpaper before hyprglaze in `hyprland.lua`.
+On Hyprland 0.57.2, equal-order background surfaces are drawn in map order,
+the later one on top. To make the result independent of startup order, use a
+layer rule:
+
+```lua
+hl.layer_rule({ name = "hyprglaze-over-wallpaper", match = { namespace = "^hyprglaze$" }, order = -1 })
+```
+
+Hyprland sorts layers by `order` descending and draws lower values later (on
+top), so `order = -1` puts hyprglaze in front of wallpaper providers left at
+the default `order = 0`.
+
+## Per-monitor and per-workspace overrides
+
+`[monitor."NAME"]` and `[workspace.N]` blocks override global settings for one
+output or workspace. Both are optional and can be used together; a field a
+block does not set is inherited from the next lower-precedence scope instead
+of being reset.
+
+```toml
+theme = "Rosé Pine"
+
+[monitor."*"]                    # defaults for every monitor
+transparent_background = true
+
+[monitor."DP-1"]                 # overrides the wildcard for this output
+effect = "snow"
+theme = "Nord"
+
+[workspace.2]
+effects = ["fire", "particles"]
+effect_order = "ascending"
+effect_interval = 120
+
+[workspace.3]
+effect = "none"
+```
+
+Supported keys in monitor and workspace blocks:
+
+| Key | Value | Meaning |
+|-----|-------|---------|
+| `effect` | Effect name or list of names | Effect to render. A single name renders one effect; a list acts as an effect rotation list. |
+| `effects` | List of effect names | Effect rotation list. If both `effect` and `effects` are present in the same block, `effects` takes precedence. |
+| `shader` | Path | Explicit fragment shader, overriding the effect's default shader. |
+| `theme` | Theme name | Palette to use instead of the global theme. |
+| `transparent_background` | `true` / `false` | Whether the shader draws over transparency or over its own opaque theme background. |
+| `effect_order` | String | Rotation order (see below). |
+| `effect_interval` | Seconds or `[min, max]` | Delay between rotation steps. `0` disables rotation; a `[min, max]` pair picks a random delay in that range for each step. |
+
+### Table names and aliases
+
+The canonical spellings are `[monitor."NAME"]` and `[workspace.N]`. For
+compatibility, the parser also accepts `[monitors."NAME"]`,
+`[output."NAME"]`, `[outputs."NAME"]`, and `[workspaces.N]`. Wildcard defaults
+are supported as `[monitor."*"]` and `[output."*"]`.
+
+Aliases are merged field by field, with later entries winning over earlier
+ones:
+
+- **Monitors:** `[monitor."*"]` → `[output."*"]` → `[monitor."NAME"]` →
+  `[monitors."NAME"]` → `[output."NAME"]` → `[outputs."NAME"]`.
+- **Workspaces:** `[workspaces.N]` → `[workspace.N]` (the canonical
+  `[workspace.N]` wins on conflicting fields).
+
+### Precedence
+
+From highest to lowest, the effective settings for a monitor and workspace are:
+
+```
+CLI > [workspace.N] > named monitor block > wildcard monitor block > global
+```
+
+The same ordering applies to rotation lists, `effect_order`, and
+`effect_interval`. Each workspace also keeps its own rotation position, so
+switching away and back resumes that workspace's sequence. Effect-specific
+parameter sections (`[particles]`, `[snow]`, etc.) remain global; monitor and
+workspace blocks only override the keys listed above.
+
+Rotation orders are matched case-insensitively:
+
+- `default` and `random`: random order without immediate repeats (`default` is
+  an alias for `random`).
+- `random-shuffle` (alias `shuffle`): a deterministic shuffled full cycle.
+- `ascending` (aliases include `asc`, `sequential`, `in-order`, `ordered`):
+  walks the list in the order written.
+- `descending` (aliases `desc`, `reverse`): walks the list in reverse order.
+
+An unknown order falls back to `random`. `--effect`/`--effects` on the command
+line override configured effect lists; when both flags are given, the last one
+wins, and `--effects ""` selects `none`.
+
 ## Multiple monitors
 
-Without `--output` the wallpaper lands on the monitor that has focus at
+Without `--output` the layer lands on the monitor that has focus at
 startup. Name one explicitly with `--output` (or `output = "..."` in the
 config) using the names from `hyprctl monitors -j | jq -r '.[].name'`. An
 unknown name is an error listing the outputs that do exist, rather than a
@@ -291,7 +398,7 @@ silent fall back to the wrong screen. Changing it needs a restart (the
 surface is bound to its output when it is created), so a live config reload
 logs a warning instead of pretending to apply.
 
-For a wallpaper on every monitor, run one instance per monitor, from
+For a layer on every monitor, run one instance per monitor, from
 `hyprland.lua`:
 
 ```lua

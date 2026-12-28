@@ -1,16 +1,17 @@
 # hyprglaze
 
-Wayland shader wallpaper daemon for Hyprland that reacts to your windows, cursor, and music.
+Wayland shader background layer for Hyprland that reacts to your windows, cursor, and music.
 
 
 https://github.com/user-attachments/assets/570305f9-8db9-4dda-9ad8-cbc2bcdca8b5
 
 
-hyprglaze renders GLSL shaders and modular effects on the background layer. The wallpaper knows what is happening above it: window geometry, focus, cursor position, and system audio all feed the shaders in real time.
+hyprglaze renders GLSL shaders and modular effects on a background layer. Optionally set `transparent_background = true` so shaders draw over transparency and another wallpaper (e.g. hyprpaper) provides the background.
 
 ## Features
 
 - Renders behind all windows via wlr-layer-shell, on a chosen monitor or one instance per monitor
+- Optional transparent background so an external wallpaper layer (hyprpaper, mpvpaper, ...) shows through behind the effects
 - Draws at the monitor's native resolution on scaled displays, via fractional-scale and viewporter
 - Shadertoy-compatible GLSL uniforms (iResolution, iTime, iMouse, iWindow)
 - Tracks every visible window through Hyprland's own move and resize animations and follows interactive drags exactly
@@ -25,6 +26,7 @@ hyprglaze renders GLSL shaders and modular effects on the background layer. The 
 
 | Effect | Description |
 |--------|-------------|
+| `none` | No effect: draws the theme background, or nothing in transparent mode |
 | `particles` | Physics balls fall toward the focused window, settle against its frame, and pop when a window hits them |
 | `windowglow` | A soft accent glow around the focused window and a faint surface tint on the rest, swelling with bass |
 | `concentric` | Concentric rings radiate from every window's edges like contour lines, with a fainter set round the cursor |
@@ -63,7 +65,7 @@ hyprglaze renders GLSL shaders and modular effects on the background layer. The 
 
 hyprglaze talks to Hyprland through its Lua config manager, which means Hyprland 0.55 or newer configured with `hyprland.lua` rather than the classic `hyprland.conf`. At startup the daemon installs a watcher into the compositor's Lua state; if your Hyprland runs a classic config, hyprglaze will refuse to start.
 
-Developed and tested against 0.56.2. The watcher reads the monitor list through `hl.get_monitors()`; where that is unavailable it degrades to emitting only a heartbeat, which leaves the wallpaper running but tracking nothing, so prefer a recent Hyprland.
+Developed and tested against 0.56.2. The watcher reads the monitor list through `hl.get_monitors()`; where that is unavailable it degrades to emitting only a heartbeat, which leaves hyprglaze running but tracking nothing, so prefer a recent Hyprland.
 
 ### From the AUR
 
@@ -91,6 +93,9 @@ sudo zig build --release=safe --prefix /usr
 ```
 hyprglaze --effect fire --theme "Rosé Pine"
 hyprglaze --output DP-1           # render on a specific monitor
+hyprglaze --transparent-background true  # let a wallpaper layer behind show through
+hyprglaze --shader-dir /path/to/shaders
+hyprglaze --sprite-dir /path/to/sprites
 hyprglaze --list-effects          # list available effects
 hyprglaze --list-themes           # list available themes
 hyprglaze --set-theme "Nord"      # persist a theme to the config file (hot-reloads)
@@ -108,7 +113,7 @@ hl.on("hyprland.start", function()
 end)
 ```
 
-Without `--output` the wallpaper lands on the monitor that has focus at startup.
+Without `--output` the layer lands on the monitor that has focus at startup.
 
 A templated systemd unit is packaged as well (`systemctl --user enable --now hyprglaze@DP-1`),
 but it is `WantedBy=graphical-session.target`, which only something like uwsm
@@ -125,7 +130,8 @@ happens when a monitor goes away and comes back.
 hyprglaze reads `~/.config/hypr/hyprglaze.toml` and reloads it live. A minimal config:
 
 ```toml
-effect = "fluid"
+# effect = "fluid"   # omit for no effect
+# transparent_background = false  # true: draw shader over transparency (e.g. hyprpaper behind)
 theme = "Rosé Pine"
 
 [transition]
@@ -133,6 +139,68 @@ duration = 0.25
 
 [particles]           # each effect reads its own section
 count = 60
+```
+
+Effect options (global, per monitor, or per workspace):
+
+```toml
+theme = "Tokyo Night"
+effect = "particles"
+# effects = ["snow", "fluid", "none"]      # optional rotation list
+# effect_order = "random"                  # default|random|random-shuffle|ascending|descending
+# effect_interval = 600                    # seconds, or [min, max]
+# transparent_background = false           # true: shader draws over transparency, letting another background layer show through
+# shader_dir = "/path/to/shaders"          # optional override
+# sprite_dir = "/path/to/sprites"          # optional override
+```
+
+Effect rotation works with a list of effect names. `ascending` walks the list in
+the order written and `descending` walks it in reverse; `random` picks a random
+sequence per session/workspace without immediate repeats; `random-shuffle` walks
+a deterministic shuffled full cycle.
+All options are also available as CLI flags (CLI overrides config); when both
+`--effect`/`--effects` are given, the last one wins, and an empty list
+(`--effects ""`) selects `none`. `default` is an alias for `random`.
+
+`transparent_background = true` makes the hyprglaze layer transparent where
+the shader has no effect, so a wallpaper drawn behind it (for example by
+hyprpaper or mpvpaper) shows through. Effects composite their effect coverage
+over that transparency — `none` leaves the wallpaper completely visible, while
+effects such as `snow`, `swarm`, `particles`, `fire` and the others draw only
+their particles, glow, lines or other visible elements. With
+`transparent_background = false` (the default), the shader draws its own opaque
+theme background.
+
+hyprglaze renders on the wlr-layer-shell **background** layer, the same layer
+wallpaper providers use. For transparent mode the wallpaper surface must sit
+underneath hyprglaze: start the wallpaper provider before hyprglaze in
+`hyprland.lua` (on Hyprland 0.57.2, equal-order background surfaces are drawn
+in map order, later on top). To make the order independent of startup timing,
+pin hyprglaze above the wallpaper with a Hyprland layer rule:
+
+```lua
+hl.layer_rule({ name = "hyprglaze-over-wallpaper", match = { namespace = "^hyprglaze$" }, order = -1 })
+```
+
+Hyprland sorts background surfaces by `order` descending and renders the lower
+value last (on top), so `order = -1` is in front of the default `0` used by
+hyprpaper and awww. `--transparent-background true|false` overrides the config
+for that instance.
+
+Per-monitor blocks (`[monitor."NAME"]`, one config for multiple instances), wildcard defaults (`[monitor."*"]`), and per-workspace overrides (`[workspace.N]`) are supported. Precedence: `CLI > [workspace.N] > [monitor."NAME"] > [monitor."*"] > global`.
+
+```toml
+[monitor."DP-1"]
+effect = "snow"
+transparent_background = true
+
+[workspace.1]
+effect = "fire"
+
+[workspace.2]
+effects = ["fire", "particles"]
+effect_order = "random"
+effect_interval = [120, 300]
 ```
 
 Audio-reactive effects auto-detect the output monitor; set `sink` in an effect's
