@@ -81,6 +81,17 @@ fn readThemesData(allocator: std.mem.Allocator) !ThemesData {
     return .{ .data = embedded_themes_json, .owned = false };
 }
 
+/// Theme names are matched case-insensitively everywhere (lookup, hot
+/// reload checks, rotation diffing), so an equivalent spelling is not a
+/// theme change.
+pub fn themeNamesEqual(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a) |a_name| {
+        if (b) |b_name| return std.ascii.eqlIgnoreCase(a_name, b_name);
+        return false;
+    }
+    return b == null;
+}
+
 pub fn loadTheme(allocator: std.mem.Allocator, theme_name: []const u8) !Palette {
     const td = try readThemesData(allocator);
     defer if (td.owned) allocator.free(td.data);
@@ -214,6 +225,14 @@ test "parseTheme extracts colors and bg/fg from JSON object" {
     try std.testing.expectEqualStrings("test-theme", pal.themeName());
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), pal.colors[0].r, 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 16.0 / 255.0), pal.background.r, 0.01);
+}
+
+test "themeNamesEqual compares names case-insensitively and handles null" {
+    try std.testing.expect(themeNamesEqual("Nord", "nord"));
+    try std.testing.expect(themeNamesEqual(null, null));
+    try std.testing.expect(!themeNamesEqual("Nord", null));
+    try std.testing.expect(!themeNamesEqual(null, "Nord"));
+    try std.testing.expect(!themeNamesEqual("Nord", "rose-pine"));
 }
 
 test "themeList rejects a malformed themes file instead of panicking" {

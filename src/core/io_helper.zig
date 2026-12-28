@@ -113,16 +113,51 @@ pub fn exists(path: []const u8) bool {
     return true;
 }
 
-pub const system_data_dir = "/usr/share/hyprglaze";
+fn existsJoined(buf: *[512]u8, a: []const u8, b: []const u8, c: []const u8) ?[]const u8 {
+    const full = std.fmt.bufPrint(buf, "{s}/{s}/{s}", .{ a, b, c }) catch return null;
+    return if (exists(full)) full else null;
+}
 
 /// Resolve a shipped data file (shader, sprite): as given if it exists
-/// (relative to the CWD, or absolute), else under /usr/share/hyprglaze/.
+/// (relative to the CWD, or absolute), else under XDG/system data dirs.
 /// Null when neither exists.
 pub fn resolveDataPath(path: []const u8, buf: *[512]u8) ?[]const u8 {
     if (exists(path)) return path;
     if (std.fs.path.isAbsolute(path)) return null;
-    const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ system_data_dir, path }) catch return null;
-    return if (exists(full)) full else null;
+
+    // Explicit config/CLI overrides
+    if (resolveOverrideDir(path, buf)) |p| return p;
+
+    // XDG_DATA_HOME or ~/.local/share
+    if (std.c.getenv("XDG_DATA_HOME")) |xdg_z| {
+        const xdg = std.mem.span(xdg_z);
+        if (xdg.len > 0) {
+            if (existsJoined(buf, xdg, "hyprglaze", path)) |p| return p;
+        }
+    } else if (std.c.getenv("HOME")) |home_z| {
+        const home = std.mem.span(home_z);
+        const full = std.fmt.bufPrint(buf, "{s}/.local/share/hyprglaze/{s}", .{ home, path }) catch null;
+        if (full) |p| if (exists(p)) return p;
+    }
+
+    // XDG_DATA_DIRS (default: /usr/local/share:/usr/share)
+    const data_dirs_z = std.c.getenv("XDG_DATA_DIRS");
+    const data_dirs = if (data_dirs_z) |z| std.mem.span(z) else "/usr/local/share:/usr/share";
+    var it = std.mem.splitScalar(u8, data_dirs, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const full = std.fmt.bufPrint(buf, "{s}/hyprglaze/{s}", .{ dir, path }) catch continue;
+        if (exists(full)) return full;
+    }
+
+    // Explicit fallbacks for common prefixes.
+    const fallbacks = [_][]const u8{ "/usr/local/share", "/usr/share" };
+    for (fallbacks) |dir| {
+        const full = std.fmt.bufPrint(buf, "{s}/hyprglaze/{s}", .{ dir, path }) catch continue;
+        if (exists(full)) return full;
+    }
+
+    return null;
 }
 
 test "file helpers take relative paths" {
@@ -136,7 +171,48 @@ test "file helpers take relative paths" {
     try std.testing.expect(resolveDataPath("/nonexistent/x.frag", &buf) == null);
 }
 
+test "asset dir overrides resolve unprefixed shader and sprite paths" {
+    setAssetDirs("shaders", "sprites");
+    defer setAssetDirs(null, null);
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("shaders/flux.frag", resolveDataPath("flux.frag", &buf).?);
+    try std.testing.expectEqualStrings("sprites/buddy.png", resolveDataPath("buddy.png", &buf).?);
+}
+
 // libc shims, shared across modules so each one doesn't redeclare the externs.
+var shader_dir_override: ?[]const u8 = null;
+var sprite_dir_override: ?[]const u8 = null;
+
+pub fn setAssetDirs(shader_dir: ?[]const u8, sprite_dir: ?[]const u8) void {
+    shader_dir_override = shader_dir;
+    sprite_dir_override = sprite_dir;
+}
+
+fn resolveOverrideDir(path: []const u8, buf: *[512]u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, path, "shaders/")) {
+        const dir = shader_dir_override orelse return null;
+        const rest = path["shaders/".len..];
+        const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, rest }) catch return null;
+        return if (exists(full)) full else null;
+    }
+    if (std.mem.startsWith(u8, path, "sprites/")) {
+        const dir = sprite_dir_override orelse return null;
+        const rest = path["sprites/".len..];
+        const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, rest }) catch return null;
+        return if (exists(full)) full else null;
+    }
+    // Unprefixed custom assets are resolved relative to the override dirs.
+    if (shader_dir_override) |dir| {
+        const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, path }) catch null;
+        if (full) |p| if (exists(p)) return p;
+    }
+    if (sprite_dir_override) |dir| {
+        const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, path }) catch null;
+        if (full) |p| if (exists(p)) return p;
+    }
+    return null;
+}
+
 pub const libc = struct {
     pub extern "c" fn close(fd: c_int) c_int;
     pub extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;

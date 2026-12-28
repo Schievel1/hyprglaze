@@ -85,6 +85,9 @@ pub const MonitorInfo = struct {
     width: i32,
     height: i32,
     scale: f32,
+    /// Id of the workspace active on this monitor, 0 when Hyprland did not
+    /// report it in the `j/monitors` reply.
+    active_workspace_id: i64 = 0,
 
     pub fn outputName(self: *const MonitorInfo) []const u8 {
         return self.name[0..self.name_len];
@@ -393,12 +396,21 @@ fn monitorFromJson(mon: std.json.ObjectMap) !MonitorInfo {
         else => 1.0,
     } else 1.0;
 
+    const active_ws = if (mon.get("activeWorkspace")) |ws| switch (ws) {
+        .object => |obj| if (obj.get("id")) |idv| switch (idv) {
+            .integer => |id| id,
+            else => 0,
+        } else 0,
+        else => 0,
+    } else 0;
+
     var result = MonitorInfo{
         .x = jsonInt(mon.get("x")) orelse return error.BadMonitorReply,
         .y = jsonInt(mon.get("y")) orelse return error.BadMonitorReply,
         .width = jsonInt(mon.get("width")) orelse return error.BadMonitorReply,
         .height = jsonInt(mon.get("height")) orelse return error.BadMonitorReply,
         .scale = scale,
+        .active_workspace_id = active_ws,
     };
 
     // Copy the name rather than borrow it: the JSON tree it points into is
@@ -765,6 +777,17 @@ test "parseMonitor selects by exact name" {
     const other = try parseMonitor(std.testing.allocator, two_monitors, "HDMI-A-1");
     try std.testing.expectEqualStrings("HDMI-A-1", other.outputName());
     try std.testing.expectEqual(@as(i32, 3072), other.x);
+}
+
+test "parseMonitor reads the active workspace id" {
+    const reply =
+        \\[{"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1.0,
+        \\  "activeWorkspace":{"id":3,"name":"3"}}]
+    ;
+    const mon = try parseMonitor(std.testing.allocator, reply, null);
+    try std.testing.expectEqual(@as(i64, 3), mon.active_workspace_id);
+    const missing = try parseMonitor(std.testing.allocator, two_monitors, null);
+    try std.testing.expectEqual(@as(i64, 0), missing.active_workspace_id);
 }
 
 test "parseMonitor errors rather than falling back on an unknown name" {

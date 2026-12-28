@@ -20,6 +20,123 @@ const renderer_mod = @import("renderer.zig");
 pub const std_options: std.Options = .{ .log_level = .info };
 const log = std.log.scoped(.hyprglaze);
 
+const WsRotationState = struct {
+    ws_id: i64,
+    fx_step: usize = 0,
+    fx_index: usize = 0,
+    fx_next_at: f64 = 0,
+};
+
+fn findOrCreateWsRotation(states: *std.ArrayList(WsRotationState), allocator: std.mem.Allocator, ws_id: i64) !*WsRotationState {
+    for (states.items) |*st| if (st.ws_id == ws_id) return st;
+    try states.append(allocator, .{ .ws_id = ws_id });
+    return &states.items[states.items.len - 1];
+}
+
+fn gcdUsize(a_in: usize, b_in: usize) usize {
+    var a = a_in;
+    var b = b_in;
+    while (b != 0) {
+        const t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+fn fxSeed(ws_id: i64) u64 {
+    var h = std.hash.Wyhash.init(0x51F2_9A6D_7C31_B0E4);
+    h.update(std.mem.asBytes(&ws_id));
+    return h.final();
+}
+
+/// Deterministic full-cycle permutation (affine map with a stride coprime to
+/// n), reshuffled at each cycle boundary. `step` is the rotation position.
+fn affineIndex(step: usize, n: usize, seed: u64) usize {
+    if (n <= 1) return 0;
+    const cycle = step / n;
+    const pos = step % n;
+    var h = std.hash.Wyhash.init(seed ^ @as(u64, @intCast(cycle)));
+    const mixed = h.final();
+    const start: usize = @intCast(mixed % @as(u64, @intCast(n)));
+    var stride: usize = @intCast((mixed >> 32) % @as(u64, @intCast(n)));
+    if (stride == 0) stride = 1;
+    var tries: usize = 0;
+    while (gcdUsize(stride, n) != 1 and tries < n) : (tries += 1) {
+        stride = (stride % n) + 1;
+    }
+    return (start + (pos *% stride)) % n;
+}
+
+/// Deterministic shuffled full-cycle index (Fisher-Yates per cycle) for
+/// effect lists; falls back to the affine permutation for very long lists.
+fn shuffledEffectIndex(step: usize, n: usize, seed: u64) usize {
+    if (n <= 1) return 0;
+    if (n > 64) return affineIndex(step, n, seed);
+    const cycle = step / n;
+    const pos = step % n;
+    var order: [64]usize = undefined;
+    for (order[0..n], 0..) |*v, i| v.* = i;
+    const cycle_seed = seed ^ (@as(u64, @intCast(cycle)) *% 0x9E37_79B9_7F4A_7C15);
+    var prng = std.Random.DefaultPrng.init(cycle_seed);
+    var i: usize = n - 1;
+    while (i > 0) : (i -= 1) {
+        const j = prng.random().uintLessThan(usize, i + 1);
+        std.mem.swap(usize, &order[i], &order[j]);
+    }
+    return order[pos];
+}
+
+/// Choose a step in the first cycle that selects `target_index` under
+/// `order`. Reloads keep the current effect index but may change the list or
+/// order; normalizing the step keeps the next tick consistent with the index.
+fn rotationStepForIndex(len: usize, target_index: usize, order: config_mod.RotationOrder, ws_id: i64) usize {
+    if (len <= 1) return 0;
+    const target = target_index % len;
+    return switch (order) {
+        .ascending => target,
+        .descending => len - 1 - target,
+        .random_shuffle => blk: {
+            var step: usize = 0;
+            while (step < len) : (step += 1) {
+                if (shuffledEffectIndex(step, len, fxSeed(ws_id)) == target) break :blk step;
+            }
+            break :blk 0;
+        },
+        .random, .default => 0,
+    };
+}
+
+/// Choose the effect-list entry for a rotation step. `random_shuffle` is a
+/// deterministic shuffled permutation of the full list.
+fn effectIndexForStep(
+    len: usize,
+    step: usize,
+    order: config_mod.RotationOrder,
+    current_index: usize,
+    prng: *std.Random.DefaultPrng,
+    ws_id: i64,
+) usize {
+    if (len <= 1) return 0;
+    return switch (order) {
+        .ascending => step % len,
+        .descending => len - 1 - (step % len),
+        .random_shuffle => shuffledEffectIndex(step, len, fxSeed(ws_id)),
+        .random, .default => blk: {
+            if (step == 0) break :blk 0;
+            var idx = prng.random().uintLessThan(usize, len);
+            if (idx == current_index) idx = (idx + 1) % len;
+            break :blk idx;
+        },
+    };
+}
+
+fn nextInterval(iv: config_mod.Interval, prng: *std.Random.DefaultPrng) f64 {
+    if (!iv.enabled()) return 0;
+    const v = if (iv.max_s <= iv.min_s) iv.max_s else iv.min_s + prng.random().float(f32) * (iv.max_s - iv.min_s);
+    return @floatCast(@max(0.1, v));
+}
+
 var should_exit = std.atomic.Value(bool).init(false);
 
 fn onSignal(_: std.posix.SIG) callconv(.c) void {
@@ -69,38 +186,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // Load config
     var cfg = try loadConfig(allocator, &cli);
     defer config_mod.deinit(&cfg, allocator);
-
-    // Resolve shader: explicit config > effect default. Checked here, before
-    // Wayland, so a bad effect name or shader path fails fast. The effect
-    // itself is built by the Renderer once the surface exists and its real
-    // size is known (audio effects also start capture in init).
-    const default_shader = effects.Effect.defaultShaderFor(cfg.effect) orelse {
-        log.err("unknown effect: '{s}'. Available: {s}", .{ cfg.effect, effects.effect_names_csv });
-        return error.UnknownEffect;
-    };
-    const shader_path = if (cfg.shader.len > 0) cfg.shader else default_shader;
-    log.info("effect: {s}", .{cfg.effect});
-    log.info("shader: {s}", .{shader_path});
-    if (cfg.theme) |t| log.info("theme: {s}", .{t});
-
-    const shader_path_expanded = try config_mod.expandHome(allocator, shader_path);
-    defer allocator.free(shader_path_expanded);
-
-    const frag_source = renderer_mod.loadShaderFile(allocator, shader_path_expanded) catch |err| {
-        log.err("failed to load shader '{s}': {}", .{ shader_path_expanded, err });
-        return err;
-    };
-    defer allocator.free(frag_source);
-
-    // Palette
-    var pal: ?palette_mod.Palette = null;
-    if (cfg.theme) |theme_name| {
-        pal = palette_mod.loadTheme(allocator, theme_name) catch |err| {
-            log.err("failed to load theme '{s}': {}", .{ theme_name, err });
-            return err;
-        };
-        log.info("palette: {s} ({d} colors)", .{ pal.?.themeName(), pal.?.color_count });
-    }
+    iohelp.setAssetDirs(cfg.shader_dir, cfg.sprite_dir);
 
     // Hyprland IPC
     const ipc = hypr.HyprIpc.init() catch |err| {
@@ -121,6 +207,47 @@ pub fn main(init: std.process.Init.Minimal) !void {
     log.info("output: {s} {d}x{d} @({d},{d}) scale={d:.2}", .{
         mon.outputName(), mon.width, mon.height, mon.x, mon.y, mon.scale,
     });
+
+    // Resolve the effective config for the workspace active on this monitor
+    // now, before Wayland. Validate/load that instead of only the global
+    // fallback, so per-workspace overrides are checked up front and the
+    // renderer starts directly with the effect it will actually show.
+    const startup_ws_id = mon.active_workspace_id;
+    const startup_eff = config_mod.effectiveForMonitorWorkspace(&cfg, mon.outputName(), startup_ws_id);
+    var startup_rc = try config_mod.workspaceRotationForMonitor(&cfg, allocator, mon.outputName(), startup_ws_id);
+    defer config_mod.freeRotationConfig(allocator, &startup_rc);
+    var startup_prng = std.Random.DefaultPrng.init(0);
+    const startup_fx_index = effectIndexForStep(startup_rc.effects.len, 0, startup_rc.effect_order, 0, &startup_prng, startup_ws_id);
+    const startup_effect_name = if (startup_rc.effects.len > 0)
+        startup_rc.effects[startup_fx_index % startup_rc.effects.len]
+    else
+        startup_eff.effect;
+    _ = effects.Effect.defaultShaderFor(startup_effect_name) orelse {
+        log.err("unknown effect: '{s}'. Available: {s}", .{ startup_effect_name, effects.effect_names_csv });
+        return error.UnknownEffect;
+    };
+    const startup_shader = try resolveShaderForEffect(allocator, startup_effect_name, startup_eff.shader);
+    defer allocator.free(startup_shader);
+    log.info("workspace: {d}", .{startup_ws_id});
+    log.info("effect: {s}", .{startup_effect_name});
+    log.info("shader: {s}", .{startup_shader});
+    if (startup_eff.theme) |t| log.info("theme: {s}", .{t});
+
+    const frag_source = renderer_mod.loadShaderFile(allocator, startup_shader) catch |err| {
+        log.err("failed to load shader '{s}': {}", .{ startup_shader, err });
+        return err;
+    };
+    defer allocator.free(frag_source);
+
+    // Palette
+    var pal: ?palette_mod.Palette = null;
+    if (startup_eff.theme) |theme_name| {
+        pal = palette_mod.loadTheme(allocator, theme_name) catch |err| {
+            log.err("failed to load theme '{s}': {}", .{ theme_name, err });
+            return err;
+        };
+        log.info("palette: {s} ({d} colors)", .{ pal.?.themeName(), pal.?.color_count });
+    }
 
     // Detect Hyprland's animations: workspace switches mirror the
     // compositor's own slide (direction, duration, easing), and since the
@@ -169,7 +296,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return err;
     };
 
-    var r = try renderer_mod.Renderer.init(allocator, &cfg, &wl, pal, shader_path_expanded, frag_source);
+    var r = try renderer_mod.Renderer.init(
+        allocator,
+        &cfg,
+        &wl,
+        startup_effect_name,
+        pal,
+        startup_shader,
+        frag_source,
+        mon.outputName(),
+        startup_eff.transparent_background,
+    );
     defer r.deinit();
 
     log.info("entering render loop", .{});
@@ -280,7 +417,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // startup animates rather than reading as a newly seen window.
     strip.noteWindowGoals(&win_anims, &cached_snapshot, 0);
     slide.seed(cached_snapshot.workspace_id);
+    var rot_states: std.ArrayList(WsRotationState) = .empty;
+    defer rot_states.deinit(allocator);
+    var rot_prng = std.Random.DefaultPrng.init(@intCast(@as(u64, @bitCast(@as(i64, @intFromFloat(timerSeconds(&timer) * 1_000_000.0)))) ^ 0x9e3779b97f4a7c15));
 
+    initRotationForWorkspace(allocator, &cfg, &r, mon.outputName(), &rot_states, &rot_prng, cached_snapshot.workspace_id, timerSeconds(&timer), true) catch |err| {
+        log.warn("workspace rotation init failed: {} — applying workspace config directly", .{err});
+        applyWorkspaceConfig(allocator, &cfg, &r, mon.outputName(), cached_snapshot.workspace_id) catch |err2| {
+            log.warn("workspace config apply failed: {}", .{err2});
+        };
+    };
     const initial_cursor = events.cursorPos();
     const seed_cursor = geometry.toGlPoint(
         initial_cursor.x,
@@ -447,11 +593,70 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (config_watcher) |*cw| {
             if (cw.poll()) {
                 log.info("config changed, reloading", .{});
-                reloadConfig(allocator, &cfg, &r, &trans, mon.outputName()) catch |err| {
-                    log.warn("reload failed: {}", .{err});
-                };
-                configureSlide(&slide, detected.workspace, &cfg);
-                configureWindowAnim(&win_anims, detected.window, &cfg);
+                reload_once: {
+                    // Load + CLI overrides into a staged config. Nothing in
+                    // `cfg`, transitions or rotation state is touched until
+                    // the renderer has accepted the new effective workspace
+                    // config, so a failed reload keeps the old one running.
+                    var staged = loadConfig(allocator, &cli) catch |err| {
+                        log.warn("reload failed: {} — keeping previous config", .{err});
+                        break :reload_once;
+                    };
+                    var staged_committed = false;
+                    defer if (!staged_committed) config_mod.deinit(&staged, allocator);
+
+                    const active_ws_id = cached_snapshot.workspace_id;
+                    var active_state: ?WsRotationState = null;
+                    for (rot_states.items) |st| {
+                        if (st.ws_id == active_ws_id) {
+                            active_state = st;
+                            break;
+                        }
+                    }
+                    var reload_fx_index: usize = 0;
+                    iohelp.setAssetDirs(staged.shader_dir, staged.sprite_dir);
+                    const reload_result: anyerror!void = blk: {
+                        var rc0 = config_mod.workspaceRotationForMonitor(&staged, allocator, mon.outputName(), active_ws_id) catch |err| break :blk err;
+                        defer config_mod.freeRotationConfig(allocator, &rc0);
+                        reload_fx_index = if (rc0.effects.len > 0) blk2: {
+                            if (active_state) |st| break :blk2 st.fx_index % rc0.effects.len;
+                            break :blk2 effectIndexForStep(rc0.effects.len, 0, rc0.effect_order, 0, &rot_prng, active_ws_id);
+                        } else 0;
+                        break :blk applyRotationSelection(allocator, &staged, &r, mon.outputName(), active_ws_id, reload_fx_index, true);
+                    };
+                    reload_result catch |err| {
+                        log.warn("reload failed: {} — keeping previous config", .{err});
+                        iohelp.setAssetDirs(cfg.shader_dir, cfg.sprite_dir);
+                        break :reload_once;
+                    };
+
+                    // Commit.
+                    if (staged.output) |want| {
+                        if (!std.mem.eql(u8, want, mon.outputName()))
+                            log.warn("output changed to '{s}' — restart hyprglaze to apply", .{want});
+                    }
+                    trans.transition_duration = staged.transition_duration;
+                    trans.cursor_smoothing = staged.cursor_smoothing;
+                    trans.geometry_smoothing = staged.geometry_smoothing;
+                    config_mod.deinit(&cfg, allocator);
+                    cfg = staged;
+                    staged_committed = true;
+
+                    configureSlide(&slide, detected.workspace, &cfg);
+                    configureWindowAnim(&win_anims, detected.window, &cfg);
+                    reconcileRotationAfterReload(
+                        allocator,
+                        &cfg,
+                        mon.outputName(),
+                        &rot_states,
+                        &rot_prng,
+                        active_ws_id,
+                        reload_fx_index,
+                        timerSeconds(&timer),
+                    ) catch |err| {
+                        log.warn("rotation reconcile after reload failed: {}", .{err});
+                    };
+                }
             }
         }
 
@@ -538,6 +743,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // ago, captured here from the previous snapshot; the
                     // strip's own -1/+1 buckets are the nearest ids, which
                     // is only the same thing for a one-step switch.
+                    const old_ws_id = prev_snapshot.workspace_id;
                     const ws_change = slide.noteWorkspace(cached_snapshot.workspace_id, time_f64);
                     if (ws_change != .none) workspace_switches +%= 1;
                     switch (ws_change) {
@@ -558,6 +764,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         .snap => force_snap = true,
                         .none => {},
                     }
+                    if (ws_change != .none) {
+                        // rotate old workspace now that it is hidden
+                        tickRotationForWorkspace(allocator, &cfg, &r, mon.outputName(), &rot_states, &rot_prng, old_ws_id, time_f64, false);
+                        ensureRotationForWorkspace(allocator, &cfg, &r, mon.outputName(), &rot_states, &rot_prng, cached_snapshot.workspace_id, time_f64) catch |err| {
+                            log.warn("workspace rotation setup failed: {} — applying workspace config directly", .{err});
+                            applyWorkspaceConfig(allocator, &cfg, &r, mon.outputName(), cached_snapshot.workspace_id) catch |err2| {
+                                log.warn("workspace config apply failed: {}", .{err2});
+                            };
+                        };
+                    }
                 }
                 const raw = strip.deriveRawState(
                     &cached_snapshot,
@@ -574,7 +790,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // raw.win_address is non-zero only when the focused window
                 // was found in the visible list. When 0 (focus on a
                 // different monitor's workspace, or no focus), keep the
-                // previous geometry so the wallpaper doesn't snap to the
+                // previous geometry so the layer doesn't snap to the
                 // origin.
                 if (raw.win_address != 0) {
                     cached_raw_win = raw.win;
@@ -636,6 +852,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // Optional extra smoothing (off by default).
                 transition.smoothAlpha(cfg.geometry_smoothing, dt),
             );
+
+            // Rotate before update/upload so a newly installed effect gets
+            // its first update and upload on the same frame it is shown.
+            tickRotationForWorkspace(allocator, &cfg, &r, mon.outputName(), &rot_states, &rot_prng, cached_snapshot.workspace_id, timerSeconds(&timer), true);
 
             // Update effect
             r.fx().update(.{
@@ -857,64 +1077,394 @@ fn loadConfig(allocator: std.mem.Allocator, cli: *const cli_mod.CliArgs) !config
 
 /// Each override is duplicated before the old value is freed, so a failed
 /// allocation leaves `cfg` whole for the errdefer to release.
+fn parseBoolArg(v: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes") or std.ascii.eqlIgnoreCase(v, "on")) return true;
+    if (std.ascii.eqlIgnoreCase(v, "0") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "no") or std.ascii.eqlIgnoreCase(v, "off")) return false;
+    return null;
+}
+
+fn parseIntervalArg(v: []const u8) !config_mod.Interval {
+    // "300" or "120:600" or "120-600" or "120,600"
+    var sep: ?usize = null;
+    for (v, 0..) |ch, i| {
+        if ((ch == ':' or ch == '-' or ch == ',') and i > 0) { sep = i; break; }
+    }
+    if (sep) |i| {
+        const a = std.fmt.parseFloat(f32, v[0..i]) catch return error.InvalidArgument;
+        const b = std.fmt.parseFloat(f32, v[i+1..]) catch return error.InvalidArgument;
+        if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.InvalidArgument;
+        return .{ .min_s = @max(0, @min(a,b)), .max_s = @max(0, @max(a,b)) };
+    }
+    const n = std.fmt.parseFloat(f32, v) catch return error.InvalidArgument;
+    if (!std.math.isFinite(n)) return error.InvalidArgument;
+    return .{ .min_s = @max(0, n), .max_s = @max(0, n) };
+}
+
+fn parseCsvList(allocator: std.mem.Allocator, v: []const u8) ![][]u8 {
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer { for (list.items) |x| allocator.free(x); list.deinit(allocator); }
+    var it = std.mem.splitScalar(u8, v, ',');
+    while (it.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t");
+        if (trimmed.len == 0) continue;
+        const item = try allocator.dupe(u8, trimmed);
+        list.append(allocator, item) catch |err| {
+            allocator.free(item);
+            return err;
+        };
+    }
+    if (list.items.len == 0) return &.{};
+    return try list.toOwnedSlice(allocator);
+}
+
+fn freeOwnedList(allocator: std.mem.Allocator, list: [][]u8) void {
+    for (list) |x| allocator.free(x);
+    if (list.len > 0) allocator.free(list);
+}
+
+fn dupStringList(allocator: std.mem.Allocator, src: []const []const u8) ![][]u8 {
+    const out = try allocator.alloc([]u8, src.len);
+    var n: usize = 0;
+    errdefer {
+        for (out[0..n]) |x| allocator.free(x);
+        if (out.len > 0) allocator.free(out);
+    }
+    for (src, 0..) |s, i| {
+        out[i] = try allocator.dupe(u8, s);
+        n = i + 1;
+    }
+    return out;
+}
+
+/// Replace a string field only after the new copy is allocated, so an OOM
+/// leaves every existing owned slice valid for the caller's errdefer.
+fn replaceOwnedBytes(allocator: std.mem.Allocator, field: anytype, value: []const u8) !void {
+    const v = try allocator.dupe(u8, value);
+    if (field.*.len > 0) allocator.free(field.*);
+    field.* = v;
+}
+
+fn replaceOwnedOpt(allocator: std.mem.Allocator, field: *?[]const u8, value: []const u8) !void {
+    const v = try allocator.dupe(u8, value);
+    if (field.*) |old| allocator.free(old);
+    field.* = v;
+}
+
+fn applyEffectListOverride(allocator: std.mem.Allocator, cfg: *config_mod.Config, csv: []const u8) !void {
+    const list = try parseCsvList(allocator, csv);
+    errdefer freeOwnedList(allocator, list);
+    const cli_copy: ?[][]u8 = if (list.len > 0) try dupStringList(allocator, list) else null;
+    errdefer if (cli_copy) |copy| freeOwnedList(allocator, copy);
+
+    // An empty list clears the rotation list and leaves the `none` effect
+    // active, overriding workspace/monitor effect lists too.
+    const chosen: []const u8 = if (list.len > 0) list[0] else "none";
+    const new_effect = try allocator.dupe(u8, chosen);
+    errdefer allocator.free(new_effect);
+    const new_cli_effect = try allocator.dupe(u8, chosen);
+    errdefer allocator.free(new_cli_effect);
+
+    // Commit.
+    allocator.free(cfg.effect);
+    cfg.effect = new_effect;
+    freeOwnedList(allocator, cfg.effects);
+    cfg.effects = list;
+    if (cfg.cli.effects) |old| freeOwnedList(allocator, old);
+    cfg.cli.effects = cli_copy;
+    if (cfg.cli.effect) |old| allocator.free(old);
+    cfg.cli.effect = new_cli_effect;
+}
+
+fn applySingleEffectOverride(allocator: std.mem.Allocator, cfg: *config_mod.Config, value: []const u8) !void {
+    if (value.len == 0) return applyEffectListOverride(allocator, cfg, "");
+    // Prepare every allocation before mutating `cfg`.
+    const new_effect = try allocator.dupe(u8, value);
+    errdefer allocator.free(new_effect);
+    const new_cli_effect = try allocator.dupe(u8, value);
+    errdefer allocator.free(new_cli_effect);
+    const empty: [][]u8 = &.{};
+
+    allocator.free(cfg.effect);
+    cfg.effect = new_effect;
+    freeOwnedList(allocator, cfg.effects);
+    cfg.effects = empty;
+    if (cfg.cli.effects) |old| freeOwnedList(allocator, old);
+    cfg.cli.effects = null;
+    if (cfg.cli.effect) |old| allocator.free(old);
+    cfg.cli.effect = new_cli_effect;
+}
+
 fn applyCliOverrides(allocator: std.mem.Allocator, loaded: config_mod.Config, cli: *const cli_mod.CliArgs) !config_mod.Config {
     var cfg = loaded;
     errdefer config_mod.deinit(&cfg, allocator);
-    if (cli.effect_name) |e| {
-        const v = try allocator.dupe(u8, e);
-        allocator.free(cfg.effect);
-        cfg.effect = v;
+    if (cli.theme_name) |tn| {
+        try replaceOwnedOpt(allocator, &cfg.theme, tn);
+        try replaceOwnedOpt(allocator, &cfg.cli.theme, tn);
     }
     if (cli.shader_path) |sp| {
-        const v = try allocator.dupe(u8, sp);
-        allocator.free(cfg.shader);
-        cfg.shader = v;
+        try replaceOwnedBytes(allocator, &cfg.shader, sp);
+        try replaceOwnedOpt(allocator, &cfg.cli.shader, sp);
     }
-    if (cli.theme_name) |tn| {
-        const v = try allocator.dupe(u8, tn);
-        if (cfg.theme) |old| allocator.free(old);
-        cfg.theme = v;
+    if (cli.shader_dir) |sd| {
+        const expanded = try config_mod.expandHome(allocator, sd);
+        defer allocator.free(expanded);
+        try replaceOwnedOpt(allocator, &cfg.shader_dir, expanded);
+        try replaceOwnedOpt(allocator, &cfg.cli.shader_dir, expanded);
+    }
+    if (cli.sprite_dir) |sd| {
+        const expanded = try config_mod.expandHome(allocator, sd);
+        defer allocator.free(expanded);
+        try replaceOwnedOpt(allocator, &cfg.sprite_dir, expanded);
+        try replaceOwnedOpt(allocator, &cfg.cli.sprite_dir, expanded);
     }
     if (cli.output) |o| {
-        const v = try allocator.dupe(u8, o);
-        if (cfg.output) |old| allocator.free(old);
-        cfg.output = v;
+        try replaceOwnedOpt(allocator, &cfg.output, o);
         // Pinning from the command line changes the wait default too.
         if (!cfg.output_wait_set) cfg.output_wait = config_mod.defaultOutputWait(cfg.output);
+    }
+    if (cli.effects) |es| {
+        try applyEffectListOverride(allocator, &cfg, es);
+    }
+    if (cli.effect_name) |e| {
+        if (std.mem.indexOfScalar(u8, e, ',') != null) {
+            try applyEffectListOverride(allocator, &cfg, e);
+        } else {
+            try applySingleEffectOverride(allocator, &cfg, e);
+        }
+    }
+    if (cli.effect_order) |v| { cfg.effect_order = config_mod.parseOrderStr(v); cfg.cli.effect_order = cfg.effect_order; }
+    if (cli.effect_interval) |v| {
+        const interval = parseIntervalArg(v) catch |err| {
+            log.err("invalid --effect-interval value '{s}' — expected seconds or min:max", .{v});
+            return err;
+        };
+        cfg.effect_interval = interval;
+        cfg.cli.effect_interval = interval;
+    }
+    if (cli.transparent_background) |v| {
+        const enabled = parseBoolArg(v) orelse {
+            log.err("invalid --transparent-background value '{s}' — expected true/false", .{v});
+            return error.InvalidArgument;
+        };
+        cfg.transparent_background = enabled;
+        cfg.cli.transparent_background = enabled;
     }
     return cfg;
 }
 
-/// Hot-reload the TOML config. The renderer applies theme, effect and shader;
-/// the transition settings apply here. `cfg` is replaced only on success.
-fn reloadConfig(
+/// Shader path to compile for an effect: explicit configured shader wins,
+/// otherwise the effect's default. Always expanded (home-relative -> absolute)
+/// so renderer comparisons work against `r.shader_path`.
+fn resolveShaderForEffect(allocator: std.mem.Allocator, effect_name: []const u8, configured_shader: []const u8) ![]const u8 {
+    const desired = if (configured_shader.len > 0)
+        configured_shader
+    else
+        effects.Effect.defaultShaderFor(effect_name) orelse return error.UnknownEffect;
+    return config_mod.expandHome(allocator, desired);
+}
+
+fn applyRotationSelection(
     allocator: std.mem.Allocator,
     cfg: *config_mod.Config,
     r: *renderer_mod.Renderer,
-    trans: *transition.TransitionState,
-    active_output: []const u8,
+    monitor_name: ?[]const u8,
+    ws_id: i64,
+    fx_index: usize,
+    force_apply: bool,
 ) !void {
-    var new_cfg = try config_mod.load(allocator, cfg.config_path);
-    errdefer config_mod.deinit(&new_cfg, allocator);
+    var rc = try config_mod.workspaceRotationForMonitor(cfg, allocator, monitor_name, ws_id);
+    defer config_mod.freeRotationConfig(allocator, &rc);
 
-    trans.transition_duration = new_cfg.transition_duration;
-    trans.cursor_smoothing = new_cfg.cursor_smoothing;
-    trans.geometry_smoothing = new_cfg.geometry_smoothing;
+    const eff = config_mod.effectiveForMonitorWorkspace(cfg, monitor_name, ws_id);
+    const effect_name = if (rc.effects.len > 0) rc.effects[fx_index % rc.effects.len] else eff.effect;
+    const effective_shader = try resolveShaderForEffect(allocator, effect_name, eff.shader);
+    defer allocator.free(effective_shader);
 
-    // The layer surface is bound to its output when it is created, so this
-    // one cannot hot-apply. Compare against the output actually in use rather
-    // than against cfg.output: a reload re-reads the file without re-applying
-    // CLI overrides, so cfg.output would report the file's value even when
-    // --output won at startup.
-    if (new_cfg.output) |want| {
-        if (!std.mem.eql(u8, want, active_output))
-            log.warn("output changed to '{s}' — restart hyprglaze to apply", .{want});
+    const effect_same = std.mem.eql(u8, r.effect_name, effect_name);
+    const shader_same = std.mem.eql(u8, r.shader_path, effective_shader);
+    const theme_same = palette_mod.themeNamesEqual(if (r.pal) |*p| p.themeName() else null, eff.theme);
+    const transparent_same = r.transparent_background == eff.transparent_background;
+    if (force_apply or !(effect_same and shader_same and theme_same and transparent_same)) {
+        var new_cfg = cfg.*;
+        new_cfg.effect = effect_name;
+        new_cfg.shader = effective_shader;
+        new_cfg.theme = eff.theme;
+        new_cfg.transparent_background = eff.transparent_background;
+
+        var old_cfg = cfg.*;
+        old_cfg.effect = r.effect_name;
+        old_cfg.shader = r.shader_path;
+        old_cfg.theme = if (r.pal) |*p| p.themeName() else null;
+        old_cfg.transparent_background = r.transparent_background;
+
+        try r.applyConfig(&old_cfg, &new_cfg, force_apply);
+    }
+}
+
+/// Apply per-workspace config from scratch (fallback path when rotation
+/// state could not be initialised).
+fn applyWorkspaceConfig(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    r: *renderer_mod.Renderer,
+    monitor_name: ?[]const u8,
+    ws_id: i64,
+) !void {
+    try applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, 0, false);
+}
+
+fn ensureRotationForWorkspace(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    r: *renderer_mod.Renderer,
+    monitor_name: ?[]const u8,
+    states: *std.ArrayList(WsRotationState),
+    prng: *std.Random.DefaultPrng,
+    ws_id: i64,
+    now: f64,
+) !void {
+    for (states.items) |*st| {
+        if (st.ws_id == ws_id) {
+            tickRotationForWorkspace(allocator, cfg, r, monitor_name, states, prng, ws_id, now, false);
+            try applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, st.fx_index, false);
+            return;
+        }
+    }
+    try initRotationForWorkspace(allocator, cfg, r, monitor_name, states, prng, ws_id, now, true);
+}
+
+fn initRotationForWorkspace(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    r: *renderer_mod.Renderer,
+    monitor_name: ?[]const u8,
+    states: *std.ArrayList(WsRotationState),
+    prng: *std.Random.DefaultPrng,
+    ws_id: i64,
+    now: f64,
+    apply_now: bool,
+) !void {
+    var rc = try config_mod.workspaceRotationForMonitor(cfg, allocator, monitor_name, ws_id);
+    defer config_mod.freeRotationConfig(allocator, &rc);
+
+    const fx_index = effectIndexForStep(rc.effects.len, 0, rc.effect_order, 0, prng, ws_id);
+    const fx_next_at = if (rc.effect_interval.enabled() and rc.effects.len > 1) now + nextInterval(rc.effect_interval, prng) else 0;
+
+    if (apply_now) {
+        try applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, fx_index, false);
     }
 
-    try r.applyConfig(cfg, &new_cfg);
+    const st = try findOrCreateWsRotation(states, allocator, ws_id);
+    st.fx_step = 0;
+    st.fx_index = fx_index;
+    st.fx_next_at = fx_next_at;
+}
 
-    config_mod.deinit(cfg, allocator);
-    cfg.* = new_cfg;
+fn reconcileRotationAfterReload(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    monitor_name: ?[]const u8,
+    states: *std.ArrayList(WsRotationState),
+    prng: *std.Random.DefaultPrng,
+    active_ws_id: i64,
+    active_fx_index: usize,
+    now: f64,
+) !void {
+    var active_found = false;
+    for (states.items) |st| {
+        if (st.ws_id == active_ws_id) {
+            active_found = true;
+            break;
+        }
+    }
+    if (!active_found) {
+        const st = try findOrCreateWsRotation(states, allocator, active_ws_id);
+        st.* = .{ .ws_id = active_ws_id, .fx_index = active_fx_index };
+    }
+
+    for (states.items) |*st| {
+        var rc = config_mod.workspaceRotationForMonitor(cfg, allocator, monitor_name, st.ws_id) catch |err| {
+            log.warn("rotation config for workspace {d} after reload failed: {}", .{ st.ws_id, err });
+            continue;
+        };
+        defer config_mod.freeRotationConfig(allocator, &rc);
+
+        if (rc.effects.len == 0) {
+            st.fx_index = 0;
+        } else if (st.ws_id == active_ws_id) {
+            st.fx_index = active_fx_index % rc.effects.len;
+        } else {
+            st.fx_index %= rc.effects.len;
+        }
+
+        const rotates = rc.effect_interval.enabled() and rc.effects.len > 1;
+        if (!rotates) {
+            st.fx_step = 0;
+            st.fx_next_at = 0;
+        } else {
+            st.fx_step = rotationStepForIndex(rc.effects.len, st.fx_index, rc.effect_order, st.ws_id);
+            if (st.fx_next_at <= 0) {
+                st.fx_next_at = now + nextInterval(rc.effect_interval, prng);
+            }
+        }
+    }
+}
+
+fn tickRotationForWorkspace(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    r: *renderer_mod.Renderer,
+    monitor_name: ?[]const u8,
+    states: *std.ArrayList(WsRotationState),
+    prng: *std.Random.DefaultPrng,
+    ws_id: i64,
+    now: f64,
+    is_visible: bool,
+) void {
+    // Called every frame for the visible workspace: stay allocation-free
+    // unless something is actually due.
+    var found: ?*WsRotationState = null;
+    for (states.items) |*it| {
+        if (it.ws_id == ws_id) {
+            found = it;
+            break;
+        }
+    }
+    const st = found orelse return;
+
+    const fx_due = st.fx_next_at > 0 and now >= st.fx_next_at;
+    if (!fx_due) return;
+
+    var rc = config_mod.workspaceRotationForMonitor(cfg, allocator, monitor_name, ws_id) catch |err| {
+        log.warn("rotation config for workspace {d} failed: {} — retrying in 1s", .{ ws_id, err });
+        st.fx_next_at = now + 1.0;
+        return;
+    };
+    defer config_mod.freeRotationConfig(allocator, &rc);
+
+    if (rc.effect_interval.enabled() and rc.effects.len > 1) {
+        const next_step = st.fx_step + 1;
+        const next_index = effectIndexForStep(rc.effects.len, next_step, rc.effect_order, st.fx_index, prng, ws_id);
+        const next_at = now + nextInterval(rc.effect_interval, prng);
+        // A hidden workspace advances its own rotation state without
+        // touching the renderer, which belongs to the visible workspace.
+        if (is_visible) {
+            applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, next_index, false) catch |err| {
+                log.warn("rotating workspace {d} to effect '{s}' failed: {} — skipping this step", .{
+                    ws_id,
+                    rc.effects[next_index],
+                    err,
+                });
+            };
+        }
+        // Advance even if applying failed: leaving the state due would retry
+        // the same broken selection every frame instead of at the next tick.
+        st.fx_step = next_step;
+        st.fx_index = next_index;
+        st.fx_next_at = next_at;
+    } else {
+        st.fx_next_at = 0;
+    }
 }
 
 fn sceneOf(
